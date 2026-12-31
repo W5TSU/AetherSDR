@@ -53,6 +53,8 @@
 #include "models/RadioModel.h"
 #include "models/SliceModel.h"
 
+#include <QMutex>
+#include <QMutexLocker>
 #include <QCoreApplication>
 #include <QMessageBox>
 #include <QTimer>
@@ -288,6 +290,16 @@ void MainWindow::refreshRttyDecodeState()
 
 
 #ifdef HAVE_RADE
+// daxAudioReady fires on the network thread and goes straight to the engine, so
+// a stalled GUI can't hold up or overflow RADE's receive queue. The mutex lets
+// deactivateRADE() take the engine away while an emission is in flight, and
+// keeps that thread out of SliceModel, which belongs to the GUI thread.
+struct MainWindow::RadeDaxFeed {
+    QMutex mutex;
+    RADEEngine* engine{nullptr};
+    int channel{0};
+};
+
 void MainWindow::activateRADE(int sliceId)
 {
     // Guard against duplicate activation (VfoWidget + RxApplet both selecting RADE)
@@ -301,27 +313,38 @@ void MainWindow::activateRADE(int sliceId)
     auto* s = m_radioModel.slice(sliceId);
     if (!s) return;
 
-    // RADE's receive path is DAX channel audio (PanadapterStream::daxAudioReady),
-    // and only a Flex backend owns a PanadapterStream — RadioModel leaves
-    // panStream() null for every other family. The connect() further down
-    // dereferenced it bare, so selecting RADE on a Hermes-Lite 2 was a SEGFAULT,
-    // not a decline. Same shape as the null-deref that crashed every HL2 connect
-    // three seconds in (docs/HERMES.md §6 gap 1) and as the startDax() guard, which
-    // this deliberately mirrors.
+    // RADE's modem needs ONE slice's demodulated audio, and there are two ways
+    // to get it:
     //
-    // Checked HERE rather than at the connect: everything between this point and
-    // there mutates real station state — it moves the TX-slice badge, installs a
-    // PTT-off hook on TransmitModel, calls setRadeMode() and opens mic capture.
-    // Guarding only the connect would leave a radio that is half in RADE mode
-    // with no receive path and an intercepted unkey, which is worse than the
-    // crash because it looks like it worked.
+    //   seam  A backend that demodulates in this process (HL2, ANAN, HackRF,
+    //         Icom, RTL, the sim) emits each slice's audio, pre-mute, as
+    //         RadioModel::backendSliceAudioFrameReady — the same feed TCI's
+    //         receiver channels use on those radios. Pre-mute matters: RADE
+    //         mutes its slice so the operator hears decoded speech, not modem
+    //         hiss, and the modem must keep hearing it.
+    //   DAX   A Flex sends it as a DAX channel on its PanadapterStream.
     //
-    // Declining is the honest answer, not merely the safe one. A backend that
-    // demodulates in-process could carry RADE over the seam one day, but nothing
-    // routes modem audio there today, so there is no path to take.
-    if (!m_radioModel.panStream()) {
-        qCWarning(lcRade) << "MainWindow: RADE needs DAX audio, which this radio"
-                          << "does not provide — refusing to activate on slice"
+    // The seam wins when the backend has it, keyed off ownsRxAudio() rather
+    // than a family name. The sim has a PanadapterStream as well, but its
+    // seam audio is the real one (see IRadioBackend::ownsRxAudio()).
+    //
+    // With neither, decline HERE rather than at the connect further down:
+    // everything between this point and there mutates real station state — it
+    // moves the TX-slice badge, installs a PTT-off hook on TransmitModel, calls
+    // setRadeMode() and opens mic capture. Getting that far with no receive
+    // path leaves a radio half in RADE mode with an intercepted unkey, which
+    // looks like it worked. (Before the seam path, this check was the fix for
+    // a SIGSEGV on the HL2: docs/HERMES.md §18.3.)
+    //
+    // Transmit needs no choice here: sendModemTxAudio() already routes modem
+    // audio to a host-modulating backend's submitTxAudio, as AX.25 and WSPR do,
+    // and ensureDaxTxStream() answers true for a radio that takes transmit
+    // audio over the seam.
+    const auto* backend = m_radioModel.backend();
+    const bool seamRxAudio = backend && backend->ownsRxAudio();
+    if (!seamRxAudio && !m_radioModel.panStream()) {
+        qCWarning(lcRade) << "MainWindow: RADE has no receive audio on this"
+                          << "radio — refusing to activate on slice"
                           << sliceId;
         // Un-stick the control that asked. RADE is selected by a TOGGLE
         // (RxApplet/VfoWidget::radeActivated), not by the slice mode — it runs
@@ -340,9 +363,8 @@ void MainWindow::activateRADE(int sliceId)
                 applet->setRadeActive(false);
         }
         QMessageBox::warning(this, tr("RADE Unavailable"),
-            tr("RADE needs DAX audio, which this radio does not provide.\n\n"
-               "RADE's modem receives on a DAX channel, and only a FlexRadio "
-               "offers one."));
+            tr("RADE can't run on this radio, because it doesn't provide the "
+               "receive audio RADE's modem needs."));
         return;
     }
 
@@ -540,16 +562,37 @@ void MainWindow::activateRADE(int sliceId)
         }
     });
 
-    // RX path: DAX RX audio -> RADEEngine (worker) -> decoded speech -> speaker (main)
-    // Filter by the RADE slice's DAX channel so other slices' DAX audio is ignored.
-    // Look up the channel live so it tracks if the user changes DAX assignment.
+    // RX path: slice audio -> RADEEngine (worker) -> decoded speech -> speaker (main)
     int sid = sliceId;
-    connect(m_radioModel.panStream(), &PanadapterStream::daxAudioReady,
-            m_radeEngine, [this, sid](int channel, const QByteArray& pcm) {
-        auto* s = m_radioModel.slice(sid);
-        if (s && channel == s->daxChannel())
-            m_radeEngine->feedRxAudio(channel, pcm);
-    }, Qt::QueuedConnection);
+    if (seamRxAudio) {
+        // QPointer: a call already queued here can still arrive after
+        // deactivateRADE() disconnects and deletes the engine.
+        QPointer<RADEEngine> rxEngine = m_radeEngine;
+        // The backend's per-slice feed, filtered to the RADE slice. Same
+        // 24 kHz stereo float32 as a DAX channel. feedRxAudio() only accepts
+        // channel 1, a DAX-era filter; the slice filter here does that job.
+        // queueRxAudio() caps the backlog waiting for the engine thread.
+        m_radeSeamRxConn = connect(&m_radioModel, &RadioModel::backendSliceAudioFrameReady,
+                this, [rxEngine, sid](int audioSliceId, const QByteArray& pcm) {
+            if (rxEngine && audioSliceId == sid)
+                rxEngine->queueRxAudio(1, pcm);
+        });
+    } else {
+        // Filter by the RADE slice's DAX channel so other slices' DAX audio is
+        // ignored. The daxChannelChanged handler below keeps the channel live
+        // if the user changes DAX assignment.
+        auto feed = std::make_shared<RadeDaxFeed>();
+        feed->engine = m_radeEngine;
+        if (auto* radeSlice = m_radioModel.slice(sid))
+            feed->channel = radeSlice->daxChannel();
+        m_radeDaxFeed = feed;
+        m_radeDaxRxConn = connect(m_radioModel.panStream(), &PanadapterStream::daxAudioReady,
+                this, [feed](int channel, const QByteArray& pcm) {
+            QMutexLocker lock(&feed->mutex);
+            if (feed->engine && channel == feed->channel)
+                feed->engine->queueRxAudio(channel, pcm);
+        }, Qt::DirectConnection);
+    }
     connect(m_radeEngine, &RADEEngine::rxSpeechReady,
             m_audio, &AudioEngine::feedDecodedSpeech, Qt::QueuedConnection);
 
@@ -558,7 +601,8 @@ void MainWindow::activateRADE(int sliceId)
     // DAX bridge) already holds the channel; registration comes from
     // RadioModel's central status path — RADE's old private registration hook
     // had no client_handle filter and could adopt a foreign client's stream.
-    {
+    // A seam radio has no DAX channels to hold.
+    if (!seamRxAudio) {
         SliceModel* radeSlice = m_radioModel.slice(sliceId);
         int daxCh = radeSlice ? radeSlice->daxChannel() : 0;
         if (daxCh >= 1 && daxCh <= 8) {
@@ -580,6 +624,10 @@ void MainWindow::activateRADE(int sliceId)
             m_radeDaxReconcileConn = connect(
                 radeSlice, &SliceModel::daxChannelChanged,
                 this, [this](int newCh) {
+                if (m_radeDaxFeed) {
+                    QMutexLocker lock(&m_radeDaxFeed->mutex);
+                    m_radeDaxFeed->channel = newCh;
+                }
                 auto* ps = m_radioModel.panStream();
                 if (!ps) return;
                 const int oldCh = m_radeDaxChannel;
@@ -718,8 +766,14 @@ void MainWindow::deactivateRADE()
                    m_radeEngine, nullptr);
         disconnect(m_radeEngine, &RADEEngine::txModemReady,
                    m_audio, nullptr);
-        disconnect(m_radioModel.panStream(), &PanadapterStream::daxAudioReady,
-                   m_radeEngine, nullptr);
+        disconnect(m_radeDaxRxConn);
+        if (m_radeDaxFeed) {
+            // disconnect() doesn't wait for an emission already running.
+            QMutexLocker lock(&m_radeDaxFeed->mutex);
+            m_radeDaxFeed->engine = nullptr;
+        }
+        m_radeDaxFeed.reset();
+        disconnect(m_radeSeamRxConn);
         disconnect(m_radeEngine, &RADEEngine::rxSpeechReady,
                    m_audio, nullptr);
         disconnect(m_radeEngine, &RADEEngine::eooFinished,
@@ -736,7 +790,9 @@ void MainWindow::deactivateRADE()
                 m_radeDaxChannel, PanadapterStream::DaxConsumer::Rade);
             m_radeDaxChannel = 0;
         }
-        // Stop on the worker thread, then shut down the thread
+        // Stop on the worker thread, then shut down the thread. Skip the
+        // receive audio still queued, so stop() doesn't wait behind it.
+        m_radeEngine->discardQueuedRx();
         QMetaObject::invokeMethod(m_radeEngine, &RADEEngine::stop,
                                   Qt::BlockingQueuedConnection);
         if (m_radeThread) {

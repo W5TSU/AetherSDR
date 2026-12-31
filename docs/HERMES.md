@@ -2730,7 +2730,7 @@ Audited on `feat/hl2-connect-by-ip`:
 | **QSO recorder (RX half)** | **bus** | ✅ **as of §18.8** |
 | **AetherClock (WWV/WWVB)** | B + a DAX channel hold | ❌ dead |
 | **WSPR beacon** | Flex `dax_tx` | ✅ **as of §18.4** |
-| **RADE / FreeDV** | B | ❌ unavailable — now **declines** instead of crashing, §18.3 |
+| **RADE / FreeDV** | per-slice seam audio (`backendSliceAudioFrameReady`) | 🟡 wired, not yet checked on the air — §18.3 |
 | **DAX bridge / virtual audio device** | B | ❌ unavailable — already declined cleanly, §18.3 |
 | **DAX-IQ applet** | `iqDataReady` | ❌ dead — the HL2 has raw IQ, just not on that wire |
 | Digital Voice waveforms | radio-side firmware | N/A — a Flex feature, correctly absent |
@@ -2794,6 +2794,16 @@ selection for no reason.
 **Generalised:** a null guard added at the crash site is usually in the wrong
 place. The right place is before the first irreversible side effect, and the
 decline has to undo whatever the UI already drew.
+
+**RADE without DAX.** RADE now runs on a radio that demodulates in-process. Its
+modem takes the RADE slice's audio from `RadioModel::backendSliceAudioFrameReady`,
+the per-slice, pre-mute feed TCI's receiver channels already use, chosen by
+`IRadioBackend::ownsRxAudio()` rather than by family. Pre-mute is the point: RADE
+mutes its slice so the operator hears decoded speech, and the modem has to keep
+hearing the modem signal. Transmit needed no change: `sendModemTxAudio()` already
+sends modem audio to `submitTxAudio` on a host-modulating radio, as AX.25 and
+WSPR do, and `ensureDaxTxStream()` answers true there. The decline remains for a
+radio with neither path.
 
 ### 18.4 WSPR TX: the first host-modulated transmit feature
 

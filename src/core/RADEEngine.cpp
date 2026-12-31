@@ -123,6 +123,8 @@ bool RADEEngine::start()
     m_txFeatAccum.clear();
     m_rxAccum.clear();
     m_synced = false;
+    m_rxDroppedBlocks.store(0);
+    m_rxDiscard.store(false);
 
     m_radeText = rade_text_create();
     if (m_radeText) {
@@ -392,6 +394,26 @@ void RADEEngine::feedTxAudio(const QByteArray& pcm)
 #else
     Q_UNUSED(pcm);
 #endif
+}
+
+void RADEEngine::queueRxAudio(int channel, const QByteArray& pcm)
+{
+    constexpr qsizetype kLimit = kRxBytesPerMs * kMaxRxBacklogMs;
+    if (m_rxPendingBytes.load() + pcm.size() > kLimit) {
+        const quint64 dropped = ++m_rxDroppedBlocks;
+        // First drop, then every 100th, so a CPU that can't keep up shows
+        // in the log without flooding it.
+        if (dropped == 1 || dropped % 100 == 0)
+            qCWarning(lcRade) << "RADEEngine: receive can't keep up — dropped"
+                              << dropped << "audio blocks";
+        return;
+    }
+    m_rxPendingBytes += pcm.size();
+    QMetaObject::invokeMethod(this, [this, channel, pcm]() {
+        m_rxPendingBytes -= pcm.size();
+        if (!m_rxDiscard.load())
+            feedRxAudio(channel, pcm);
+    }, Qt::QueuedConnection);
 }
 
 void RADEEngine::feedRxAudio(int channel, const QByteArray& pcm)

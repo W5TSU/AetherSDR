@@ -7299,6 +7299,19 @@ if(RADE_FOUND)
     add_test(NAME rade_phase_renorm_test COMMAND rade_phase_renorm_test)
 endif()
 
+# RADEEngine receive backlog cap: blocks past kMaxRxBacklogMs are dropped and
+# counted instead of queueing without limit, and discardQueuedRx() lets stop()
+# skip what's already queued. Runs the engine on the test thread with no radio
+# or audio device; needs the vendored RADE tree for the decode half.
+if(RADE_FOUND)
+    add_executable(rade_rx_backlog_test tests/rade_rx_backlog_test.cpp)
+    target_link_libraries(rade_rx_backlog_test PRIVATE aethercore Qt6::Core)
+    if(NOT MSVC)
+        target_compile_options(rade_rx_backlog_test PRIVATE -Wno-cpp)
+    endif()
+    add_test(NAME rade_rx_backlog_test COMMAND rade_rx_backlog_test)
+endif()
+
 # GUI harnesses that link aethercore used to receive ThemeManager,
 # SettingsHelpers, and ShortcutManager accidentally from that engine archive.
 # Run this retrofit only after every test target has been declared, preserving

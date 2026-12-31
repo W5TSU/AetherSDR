@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QByteArray>
 #include <QString>
+#include <atomic>
 #include <memory>
 
 #ifdef HAVE_RADE
@@ -43,6 +44,24 @@ public:
     static constexpr int kEooSilenceTailMs    = 60;  // Silence appended to flush upsampler FIR through DAX
     static constexpr int kEooTransportMarginMs = 50; // DAX UDP pipeline margin before set_mox=0
 
+    // Most receive audio that may wait for the engine thread. A slow
+    // engine (a Debug build, a busy CPU) can't keep up in real time; without
+    // a cap the backlog grows without limit, and stop() then waits for all
+    // of it with the GUI blocked.
+    static constexpr int kMaxRxBacklogMs = 500;
+
+    // Thread-safe. Queues one block of receive audio (24kHz stereo float32)
+    // to feedRxAudio() on the engine's thread, channel unchanged. Drops the
+    // block, and counts it, when kMaxRxBacklogMs of audio is already waiting.
+    void queueRxAudio(int channel, const QByteArray& pcm);
+
+    // Thread-safe. Blocks dropped by queueRxAudio() since start().
+    quint64 rxDroppedBlocks() const { return m_rxDroppedBlocks.load(); }
+
+    // Thread-safe. Makes queued receive blocks return without decoding, so
+    // a stop() queued behind them runs at once. start() clears it.
+    void discardQueuedRx() { m_rxDiscard.store(true); }
+
     // Returns "RADE vN" where N is the integer from rade_version(), or empty if RADE not compiled in.
     static QString versionString();
 
@@ -76,6 +95,13 @@ signals:
     void eooCallsignReceived(const QString& callsign);
 
 private:
+    // 24 kHz x 2 channels x sizeof(float), per millisecond.
+    static constexpr qsizetype kRxBytesPerMs = 24 * 2 * 4;
+
+    std::atomic<qsizetype> m_rxPendingBytes{0};
+    std::atomic<quint64>   m_rxDroppedBlocks{0};
+    std::atomic<bool>      m_rxDiscard{false};
+
 #ifdef HAVE_RADE
     struct rade*         m_rade{nullptr};
     LPCNetEncState*      m_lpcnetEnc{nullptr};

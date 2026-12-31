@@ -1878,6 +1878,10 @@ private:
     bool m_radePrevMute{false};
     int m_radeDaxChannel{0};  // DAX channel RADE holds via PanadapterStream (#3305)
     QMetaObject::Connection m_radeDaxReconcileConn;  // RADE slice dax= change → move the Rade hold
+    struct RadeDaxFeed;  // what the network thread needs to hand RADE DAX audio
+    std::shared_ptr<RadeDaxFeed> m_radeDaxFeed;
+    QMetaObject::Connection m_radeDaxRxConn;   // Flex DAX audio → RADE
+    QMetaObject::Connection m_radeSeamRxConn;  // per-slice seam audio → RADE (non-Flex radios)
     QMetaObject::Connection m_freedvMoxConn;
     QMetaObject::Connection m_radeMoxFallbackConn;
     QString m_lastRadeRxCallsign;
